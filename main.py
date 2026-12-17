@@ -218,6 +218,15 @@ def app_js():
     return FileResponse("app.js")
 
 
+
 @app.get("/style.css")
 def style_css():
     return FileResponse("style.css")
+
+
+
+
+# run>>
+#pip install -r requirements.txt
+#uvicorn main:app --reload
+
