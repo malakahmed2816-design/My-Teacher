@@ -1,3 +1,4 @@
+import json
 import re
 from datetime import datetime, timedelta
 
@@ -373,3 +374,22 @@ def timetable(teacher_id, start_date, end_date):
 def today_lessons(teacher_id):
     today = datetime.now().strftime("%Y-%m-%d")
     return timetable(teacher_id, today, today)
+
+
+# ====================== بيانات الواجهة ======================
+MAX_STATE_BYTES = 30 * 1024 * 1024
+
+
+def load_state(teacher_id):
+    raw = db.get_state(teacher_id)
+    return {"data": json.loads(raw) if raw else None}
+
+
+def store_state(teacher_id, data):
+    if not isinstance(data, dict):
+        raise ValidationError("البيانات غير صالحة")
+    text = json.dumps(data, ensure_ascii=False)
+    if len(text.encode("utf-8")) > MAX_STATE_BYTES:
+        raise ValidationError("حجم البيانات كبير جدًا (غالبًا بسبب الصور)")
+    db.save_state(teacher_id, text)
+ today, today)
