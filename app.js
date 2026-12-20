@@ -1,18 +1,36 @@
 const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let D;const KEY='myteacher.v1',ACC='myteacher.accounts',DATA=['students','groups','lessons','att','pays','notes','onboarded'];
-const blank=()=>({students:[],groups:[],lessons:[],att:{},pays:[],notes:[],onboarded:false});
-let cur=sessionStorage.getItem('mt-cur')||'';
+let D;const KEY='myteacher.v1',ACC='myteacher.accounts',DATA=['students','groups','lessons','att','pays','onboarded','seq'];
+const blank=()=>({students:[],groups:[],lessons:[],att:{},pays:[],onboarded:false,seq:1000});
+let cur=sessionStorage.getItem('mt-cur')||'',token=sessionStorage.getItem('mt-token')||'',loaded=false,dirty=false,saveT=null;
 const rd=k=>{try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}};
-/* الحسابات محفوظة لوحدها، وبيانات كل حساب (طلاب/مجموعات/حصص/حضور) محفوظة تحت اسمه هو بس */
-const acc=rd(ACC)||(()=>{const o=rd(KEY)||{};return{users:o.users||[],seq:o.seq||1000}})();
-D=Object.assign({user:{name:'Teacher'},users:acc.users,seq:acc.seq},blank());
-const loadUser=u=>{cur=u;sessionStorage.setItem('mt-cur',u);Object.assign(D,blank(),rd('myteacher.data.'+u)||{})};
-const save=()=>{try{localStorage.setItem(ACC,JSON.stringify({users:D.users,seq:D.seq}));if(cur)localStorage.setItem('myteacher.data.'+cur,JSON.stringify(Object.fromEntries(DATA.map(k=>[k,D[k]]))))}catch(e){}};
-if(cur)loadUser(cur);
+D=Object.assign({user:{name:'Teacher'}},blank());
+/* الداتا بتتحفظ على السيرفر (قاعدة البيانات)، ونسخة احتياطية في المتصفح */
+async function api(path,method='GET',body){
+const r=await fetch(path,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body)});
+let j=null;try{j=await r.json()}catch(e){}
+if(!r.ok){const e=new Error(j&&typeof j.detail==='string'?j.detail:'حدث خطأ، حاول مرة أخرى');e.status=r.status;throw e}
+return j}
+const payload=()=>Object.fromEntries(DATA.map(k=>[k,D[k]]));
+const save=()=>{if(!cur||!loaded)return;try{localStorage.setItem('myteacher.backup.'+cur,JSON.stringify(payload()))}catch(e){}
+dirty=true;clearTimeout(saveT);saveT=setTimeout(flush,500)};
+async function flush(){clearTimeout(saveT);if(!dirty||!token||!loaded)return;dirty=false;
+try{await api('/api/state','PUT',{data:payload()})}catch(e){if(e.status===401)return sessionLost();dirty=true;saveT=setTimeout(flush,5000)}}
+window.addEventListener('pagehide',()=>{if(dirty&&token&&loaded)try{fetch('/api/state',{method:'PUT',keepalive:true,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({data:payload()})})}catch(e){}});
+function clearSession(){clearTimeout(saveT);token='';cur='';loaded=false;dirty=false;authed=false;Object.assign(D,blank());['mt-auth','mt-cur','mt-user','mt-token'].forEach(k=>sessionStorage.removeItem(k))}
+function sessionLost(){clearSession();authMode='login';render();toast('انتهت الجلسة، سجّل دخولك تاني')}
+/* أول مرة على السيرفر: لو فيه بيانات قديمة محفوظة في المتصفح بنفس الاسم، بنرفعها */
+function legacyData(name){const d=rd('myteacher.data.'+name.trim().toLowerCase());
+if(!d||!((d.students&&d.students.length)||(d.groups&&d.groups.length)))return null;
+const old=rd(ACC)||rd(KEY)||{};let mx=Number(old.seq)||1000;
+[d.students,d.groups,d.lessons,d.pays].forEach(a=>(a||[]).forEach(x=>{const n=parseInt(String(x.id).replace(/\D/g,''),10);if(n>mx)mx=n}));
+d.seq=mx;return d}
+async function loadState(){const r=await api('/api/state');let d=r.data,mig=false;
+if(!d){d=legacyData(me);mig=!!d}
+Object.assign(D,blank(),d||{});loaded=true;if(mig){dirty=true;flush();toast('تم نقل بياناتك القديمة للسيرفر')}}
 const today=()=>new Date().toLocaleDateString('sv'),nowMin=()=>{const d=new Date();return d.getHours()*60+d.getMinutes()};
 const tm=t=>{const[h,m]=t.split(':').map(Number);return h*60+m};
 const money=n=>Number(n||0).toLocaleString('en')+' ج.م';
-let view='home',hdate=today(),authed=sessionStorage.getItem('mt-auth')==='1',date=today(),q='',gf='',af='',sel=null;if(authed&&!cur)authed=false;
+let view='home',hdate=today(),authed=false,date=today(),q='',gf='',af='',sel=null;
 const stu=id=>D.students.find(s=>s.id===id);
 const toast=m=>{const t=document.createElement('div');t.className='toast';t.textContent=m;document.body.append(t);setTimeout(()=>t.remove(),2600)};
 function lstatus(l){if(l.cancelled)return'Cancelled';const t=today();if(l.date>t)return'Upcoming';if(l.date<t)return'Completed';const n=nowMin();return n<tm(l.start)?'Upcoming':n<tm(l.end)?'Progress':'Completed'}
@@ -20,13 +38,10 @@ const AR={Present:'حاضر',Late:'متأخر',Absent:'غائب',Excused:'بعذ
 const akey=(l,s)=>l+'_'+s,getA=(l,s)=>D.att[akey(l,s)];
 function lessonPrice(l){return Number(l.price)||0}
 /* notifications: one per attendance event, never duplicated */
-function notify(l,s,type){return;const k=akey(l.id,s.id)+'_'+type;if(D.notes.some(n=>n.key===k))return;
-const when=l.date+' '+l.start,txt={Present:`السلام عليكم ${s.parent}، حضر الطالب ${s.name} حصة ${gname(s)} في موعدها (${when}).`,Late:`السلام عليكم ${s.parent}، حضر الطالب ${s.name} حصة ${gname(s)} متأخرًا (${when}). تم تحديث الحضور.`,Absent:`السلام عليكم ${s.parent}، نفيدكم بأن الطالب ${s.name} تغيّب عن حصة ${gname(s)} (${when}).`}[type];
-D.notes.unshift({key:k,sid:s.id,type,to:s.wa,text:txt,time:new Date().toLocaleString(),sent:false})}
 function setAtt(l,s,status,silent){const k=akey(l.id,s.id),cur=D.att[k];
 if(cur&&cur.status===status)return;
 D.att[k]={status,time:status==='Present'||status==='Late'?new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):(cur&&cur.time)||''};
-if(!silent&&['Present','Late','Absent'].includes(status))notify(l,s,status);save()}
+save()}
 function autoAbsent(){let ch=0;const t=today(),n=nowMin();
 D.lessons.forEach(l=>{if(l.cancelled)return;const due=l.date<t||(l.date===t&&n>=tm(l.start)+30);if(!due)return;
 l.students.forEach(id=>{const s=stu(id);if(s&&!getA(l.id,id)){setAtt(l,s,'Absent');ch++}})});if(ch&&authed)render()}
@@ -48,19 +63,23 @@ const copy=id=>{navigator.clipboard&&navigator.clipboard.writeText(id).then(()=>
 /* views */
 function render(){const r=$('#root');if(!authed){r.innerHTML=authHtml();bindAuth();return}if(!D.onboarded&&!D.groups.length){r.innerHTML=welcomeHtml();bindWelcome();return}
 const tabs=[['home','📋 جدولي'],['groups','👥 المجموعات'],['students','🎓 الطلاب'],['attendance','✅ الحضور']];
-r.innerHTML=`<div class="app"><nav><h1><span class="logo">MT</span>My Teacher<small>${esc(me||'مكتب المدرس الخاص')}</small></h1>${tabs.map(t=>`<a tabindex="0" role="button" data-v="${t[0]}" class="${view===t[0]?'on':''}">${t[1]}</a>`).join('')}<a tabindex="0" role="button" data-v="out" style="margin-top:auto">🚪 تسجيل الخروج</a></nav><main class="enter">${({home,dashboard,groups,students,schedule,attendance,payments,messages})[view]()}</main></div>`;
-r.querySelectorAll('nav a').forEach(a=>{const go=()=>{if(a.dataset.v==='out'){save();authed=false;cur='';Object.assign(D,blank());sessionStorage.removeItem('mt-auth');sessionStorage.removeItem('mt-cur');sessionStorage.removeItem('mt-user');view='home';sel=null}else{view=a.dataset.v;sel=null}render()};a.onclick=go;a.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}}});
+r.innerHTML=`<div class="app"><nav><h1><span class="logo">MT</span>My Teacher<small>${esc(me||'مكتب المدرس الخاص')}</small></h1>${tabs.map(t=>`<a tabindex="0" role="button" data-v="${t[0]}" class="${view===t[0]?'on':''}">${t[1]}</a>`).join('')}<a tabindex="0" role="button" data-v="out" style="margin-top:auto">🚪 تسجيل الخروج</a></nav><main class="enter">${({home,dashboard,groups,students,schedule,attendance,payments})[view]()}</main></div>`;
+r.querySelectorAll('nav a').forEach(a=>{const go=async()=>{if(a.dataset.v==='out'){await flush();api('/api/auth/logout','POST').catch(()=>{});clearSession();view='home';sel=null}else{view=a.dataset.v;sel=null}render()};a.onclick=go;a.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go()}}});
 bind()}
 let authMode=null,me=sessionStorage.getItem('mt-user')||'';
-function authHtml(){const su=(authMode||(D.users.length?'login':'signup'))==='signup';
-return`<div class="login auth"><form class="card" id="af"><div class="logo big-logo">MT</div><h2 style="text-align:center">${su?'إنشاء حساب جديد':'تسجيل الدخول'}</h2><p class="muted" style="text-align:center">${su?'أنشئ حسابك للبدء في إدارة طلابك وحصصك.':'أهلًا بعودتك. سجّل دخولك لمتابعة جدولك.'}</p><label>الاسم<input id="au" required autocomplete="username"></label><label>كلمة المرور<input id="ap" type="password" required minlength="4" autocomplete="${su?'new-password':'current-password'}"></label>${su?'<label>تأكيد كلمة المرور<input id="ap2" type="password" required minlength="4" autocomplete="new-password"></label>':''}<p id="ae" style="color:var(--bad);min-height:1.4em" role="alert"></p><button class="btn" style="width:100%">${su?'إنشاء الحساب':'دخول'}</button><p class="muted" style="text-align:center;margin-top:14px">${su?'لديك حساب؟':'ليس لديك حساب؟'} <a href="#" id="sw" class="linkbtn">${su?'تسجيل الدخول':'إنشاء حساب'}</a></p></form></div>`}
-function bindAuth(){const su=(authMode||(D.users.length?'login':'signup'))==='signup';
+function authHtml(){const su=(authMode||'login')==='signup';
+return`<div class="login auth"><form class="card" id="af"><div class="logo big-logo">MT</div><h2 style="text-align:center">${su?'إنشاء حساب جديد':'تسجيل الدخول'}</h2><p class="muted" style="text-align:center">${su?'أنشئ حسابك للبدء في إدارة طلابك وحصصك.':'أهلًا بعودتك. سجّل دخولك لمتابعة جدولك.'}</p><label>الاسم<input id="au" required autocomplete="username"></label><label>كلمة المرور<input id="ap" type="password" required minlength="6" autocomplete="${su?'new-password':'current-password'}"></label>${su?'<label>تأكيد كلمة المرور<input id="ap2" type="password" required minlength="6" autocomplete="new-password"></label>':''}<p id="ae" style="color:var(--bad);min-height:1.4em" role="alert"></p><button class="btn" style="width:100%">${su?'إنشاء الحساب':'دخول'}</button><p class="muted" style="text-align:center;margin-top:14px">${su?'لديك حساب؟':'ليس لديك حساب؟'} <a href="#" id="sw" class="linkbtn">${su?'تسجيل الدخول':'إنشاء حساب'}</a></p></form></div>`}
+function bindAuth(){const su=(authMode||'login')==='signup';
 $('#sw').onclick=e=>{e.preventDefault();authMode=su?'login':'signup';render()};
-$('#af').onsubmit=async e=>{e.preventDefault();let uname;const u=$('#au').value.trim().toLowerCase(),p=$('#ap').value,err=t=>{$('#ae').textContent=t};
-if(su){if(p!==$('#ap2').value)return err('كلمتا المرور غير متطابقتين.');if(D.users.some(x=>x.username===u))return err('هذا الاسم مستخدم من قبل.');
-const salt=Math.random().toString(36).slice(2),nm=$('#au').value.trim();D.users.push({name:nm,username:u,salt,h:await hash(salt+p)});save();me=nm;uname=u}
-else{const x=D.users.find(y=>y.username===u||y.name.trim().toLowerCase()===u);if(!x||x.h!==await hash(x.salt+p))return err('الاسم أو كلمة المرور غير صحيحة.');me=x.name;uname=x.username}
-loadUser(uname);authed=true;sessionStorage.setItem('mt-auth','1');sessionStorage.setItem('mt-user',me);authMode=null;autoAbsent();render()}}
+$('#af').onsubmit=async e=>{e.preventDefault();const nm=$('#au').value.trim(),p=$('#ap').value,err=t=>{$('#ae').textContent=t},btn=$('#af button');
+if(su&&p!==$('#ap2').value)return err('كلمتا المرور غير متطابقتين.');
+btn.disabled=true;err('');
+try{if(su)await api('/api/auth/register','POST',{name:nm,password:p});
+const res=await api('/api/auth/login','POST',{name:nm,password:p});
+token=res.token;cur=String(res.teacher.id);me=res.teacher.name;
+sessionStorage.setItem('mt-token',token);sessionStorage.setItem('mt-cur',cur);sessionStorage.setItem('mt-user',me);sessionStorage.setItem('mt-auth','1');
+await loadState();authed=true;authMode=null;autoAbsent();render()}
+catch(x){btn.disabled=false;err(x instanceof TypeError?'تعذّر الاتصال بالسيرفر. اتأكدي إنه شغال.':x.message)}}}
 async function hash(s){try{const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}catch(e){return btoa(s)}}
 function dashboard(){const t=today(),ym=t.slice(0,7),tl=D.lessons.filter(l=>l.date===t&&!l.cancelled).sort((a,b)=>a.start.localeCompare(b.start));
 let pre=0,ab=0;tl.forEach(l=>l.students.forEach(id=>{const a=getA(l.id,id);if(a&&(a.status==='Present'||a.status==='Late'))pre++;if(a&&a.status==='Absent')ab++}));
@@ -90,9 +109,8 @@ return`<button class="btn alt" data-act="back">العودة للطلاب</button
 function schedule(){const d=new Date(date+'T00:00');const wk=[...Array(7)].map((_,i)=>{const x=new Date(d);x.setDate(d.getDate()-((d.getDay()+6)%7)+i);return x.toLocaleDateString('sv')});
 return`<h2>الجدول</h2><div class="card"><div class="row"><input type="date" id="dt" value="${date}"><button class="btn alt" data-act="prev">الأسبوع السابق</button><button class="btn alt" data-act="next">الأسبوع التالي</button><button class="btn" data-act="newLesson">إضافة حصة</button></div></div><br><div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">${wk.map(w=>`<div class="card"><b>${new Date(w+'T00:00').toLocaleDateString('ar-EG',{weekday:'long',day:'numeric',month:'short'})}</b>${w===today()?' <span class="pill Progress">اليوم</span>':''}<br><br>${D.lessons.filter(l=>l.date===w).sort((a,b)=>a.start.localeCompare(b.start)).map(lessonCard).join('')||'<span class="muted">فارغ</span>'}</div>`).join('')}</div>`}
 function attendance(){const t=today(),ls=D.lessons.filter(l=>l.date===t&&!l.cancelled).sort((a,b)=>a.start.localeCompare(b.start));
-return`<h2>الحضور</h2><div class="card"><label>رقم الطالب<input class="big" id="sidin" placeholder="اكتب رقم الطالب ثم اضغط Enter" autofocus autocomplete="off"></label><div id="res"></div></div><br><div class="card"><h3>مسح رمز QR</h3><div class="row"><button class="btn" id="scanbtn">تشغيل الكاميرا للمسح</button><button class="btn alt" id="scanstop" style="display:none">إيقاف الكاميرا</button></div><video id="vid" playsinline muted style="display:none;width:100%;max-width:420px;border-radius:10px;margin-top:10px"></video><canvas id="cv" style="display:none"></canvas></div><br><div class="card scroll"><h3>حصص اليوم</h3><p class="muted">الطالب الذي لا يسجّل حضوره بعد 30 دقيقة من بداية الحصة يُسجّل غائبًا تلقائيًا ويُبلَّغ ولي أمره مرة واحدة.</p><table><tr><th>الحصة</th><th>الطالب</th><th>الحالة</th><th>وقت الوصول</th><th>تصحيح</th></tr>${ls.flatMap(l=>l.students.map(id=>{const s=stu(id);if(!s)return'';const a=getA(l.id,id);return`<tr><td>${l.start}–${l.end}</td><td>${esc(s.name)}</td><td>${a?`<span class="pill ${a.status}">${T(a.status)}</span>`:'<span class="muted">في الانتظار</span>'}</td><td>${a?.time||''}</td><td><select data-fix="${l.id}|${id}"><option value="">اختر الحالة</option>${['Present','Late','Absent','Excused'].map(x=>`<option value="${x}">${T(x)}</option>`).join('')}</select></td></tr>`})).join('')||'<tr><td class="muted">لا توجد حصص اليوم.</td></tr>'}</table></div>`}
+return`<h2>الحضور</h2><div class="card"><label>رقم الطالب<input class="big" id="sidin" placeholder="اكتب رقم الطالب ثم اضغط Enter" autofocus autocomplete="off"></label><div id="res"></div></div><br><div class="card"><h3>مسح رمز QR</h3><div class="row"><button class="btn" id="scanbtn">تشغيل الكاميرا للمسح</button><button class="btn alt" id="scanstop" style="display:none">إيقاف الكاميرا</button></div><video id="vid" playsinline muted style="display:none;width:100%;max-width:420px;border-radius:10px;margin-top:10px"></video><canvas id="cv" style="display:none"></canvas></div><br><div class="card scroll"><h3>حصص اليوم</h3><p class="muted">الطالب الذي لا يسجّل حضوره بعد 30 دقيقة من بداية الحصة يُسجّل غائبًا تلقائيًا.</p><table><tr><th>الحصة</th><th>الطالب</th><th>الحالة</th><th>وقت الوصول</th><th>تصحيح</th></tr>${ls.flatMap(l=>l.students.map(id=>{const s=stu(id);if(!s)return'';const a=getA(l.id,id);return`<tr><td>${l.start}–${l.end}</td><td>${esc(s.name)}</td><td>${a?`<span class="pill ${a.status}">${T(a.status)}</span>`:'<span class="muted">في الانتظار</span>'}</td><td>${a?.time||''}</td><td><select data-fix="${l.id}|${id}"><option value="">اختر الحالة</option>${['Present','Late','Absent','Excused'].map(x=>`<option value="${x}">${T(x)}</option>`).join('')}</select></td></tr>`})).join('')||'<tr><td class="muted">لا توجد حصص اليوم.</td></tr>'}</table></div>`}
 function payments(){return`<h2>المدفوعات</h2><div class="card"><button class="btn" data-act="newPay">تسجيل دفعة</button></div><br><div class="card scroll"><table><tr><th>الطالب</th><th>المستحق حتى الآن</th><th>المدفوع</th><th>المتبقي</th></tr>${D.students.map(s=>{const f=fin(s);return`<tr><td>${esc(s.name)}</td><td>${money(f.due)}</td><td>${money(f.paid)}</td><td>${money(f.out)}</td></tr>`}).join('')||'<tr><td class="muted">لا يوجد طلاب بعد.</td></tr>'}</table></div><br><div class="card scroll"><h3>سجل المدفوعات</h3><table><tr><th>التاريخ</th><th>الطالب</th><th>المبلغ</th></tr>${D.pays.map(p=>`<tr><td>${p.date}</td><td>${esc(stu(p.sid)?.name||'طالب محذوف')}</td><td>${money(p.amt)}</td></tr>`).join('')||'<tr><td class="muted">لا توجد مدفوعات بعد.</td></tr>'}</table></div>`}
-function messages(){return`<h2>سجل واتساب</h2><div class="card scroll"><p class="muted">الرسائل تُرسل فقط لرقم ولي الأمر. اضغط إرسال لفتح واتساب والرسالة جاهزة.</p><table><tr><th>الوقت</th><th>رقم ولي الأمر</th><th>النوع</th><th>الرسالة</th><th></th></tr>${D.notes.map((n,i)=>`<tr><td>${esc(n.time)}</td><td>${esc(n.to)}</td><td><span class="pill ${n.type}">${T(n.type)}</span></td><td style="white-space:normal;min-width:240px">${esc(n.text)}</td><td><button class="btn sm ${n.sent?'alt':''}" data-send="${i}">${n.sent?'تم الإرسال. إعادة إرسال':'إرسال'}</button></td></tr>`).join('')||'<tr><td class="muted">لا توجد رسائل بعد.</td></tr>'}</table></div>`}
 /* QR scanning */
 let stream=null,lastCode='',lastT=0;
 async function startScan(){try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}})}catch(e){toast('الكاميرا محظورة. يرجى السماح بالوصول للكاميرا ثم المحاولة مرة أخرى.');return}attachVid();tick()}
@@ -101,14 +119,12 @@ function stopScan(){stream&&stream.getTracks().forEach(t=>t.stop());stream=null;
 function tick(){if(!stream)return;const v=$('#vid');if(!v){stream.getTracks().forEach(t=>t.stop());stream=null;return}
 if(v.readyState>=2&&window.jsQR){const c=$('#cv'),x=c.getContext('2d',{willReadFrequently:true});c.width=v.videoWidth;c.height=v.videoHeight;x.drawImage(v,0,0);const r=jsQR(x.getImageData(0,0,c.width,c.height).data,c.width,c.height);
 if(r&&r.data){const code=r.data.trim().toUpperCase(),now=Date.now();if(code!==lastCode||now-lastT>6000){lastCode=code;lastT=now;handleScan(code)}}}requestAnimationFrame(tick)}
-function handleScan(code){const r=checkin(code);let idx=-1;
-if(r.fresh){idx=D.notes.findIndex(n=>n.key===akey(r.l.id,r.s.id)+'_'+r.done);if(idx>=0){const n=D.notes[idx];const w=window.open('https://wa.me/'+n.to.replace(/\D/g,'')+'?text='+encodeURIComponent(n.text),'_blank','noopener');if(w){n.sent=true;save()}}}
+function handleScan(code){const r=checkin(code);
 render();const res=$('#res');if(!res)return;
 if(r.err&&!r.s){res.innerHTML=`<p style="color:var(--bad)">${r.err}</p>`;return}
 const body=r.err?`<p style="color:var(--bad)">${r.err}</p>`:`<p>${r.fresh?'تم تسجيل الحضور':'تم تسجيل الحضور مسبقًا'}: <span class="pill ${r.done}">${T(r.done)}</span> الساعة ${r.time}<br>الحصة ${r.l.start}–${r.l.end}</p>`;
-const n=idx>=0?D.notes[idx]:null;
-res.innerHTML=`<div class="card">${av(r.s)}<b>${esc(r.s.name)}</b> <span class="muted">${r.s.id}</span>${body}${n&&!n.sent?'<button class="btn" id="sendnow">أرسل الرسالة لولي الأمر الآن</button><p class="muted">المتصفح منع فتح واتساب تلقائيًا. اضغط الزر مرة واحدة للإرسال.</p>':n?'<p class="muted">تم فتح واتساب بالرسالة لولي الأمر.</p>':''}</div>`;
-const sn=$('#sendnow');if(sn)sn.onclick=()=>{n.sent=true;save();window.open('https://wa.me/'+n.to.replace(/\D/g,'')+'?text='+encodeURIComponent(n.text),'_blank','noopener');sn.remove()}}
+res.innerHTML=`<div class="card">${av(r.s)}<b>${esc(r.s.name)}</b> <span class="muted">${r.s.id}</span>${body}</div>`;
+}
 /* home: Arabic weekly timetable */
 function home(){const d=new Date(hdate+'T00:00'),st=new Date(d);st.setDate(d.getDate()-((d.getDay()+1)%7));
 const wk=[...Array(7)].map((_,i)=>{const x=new Date(st);x.setDate(st.getDate()+i);return x.toLocaleDateString('sv')});
@@ -162,5 +178,6 @@ if(r.err&&!r.s){res.innerHTML=`<p style="color:var(--bad)">${r.err}</p>`;return}
 const body=r.err?`<p style="color:var(--bad)">${r.err}</p>`:`<p>${r.fresh?'تم تسجيل الحضور':'تم تسجيل الحضور مسبقًا'}: <span class="pill ${r.done}">${T(r.done)}</span> الساعة ${r.time}<br>الحصة ${r.l.start}–${r.l.end}</p>`;
 res.innerHTML=`<div class="card">${av(r.s)}<b>${esc(r.s.name)}</b> <span class="muted">${r.s.id}</span>${body}</div>`;if(r.fresh){const x=$('#sidin');x.value='';render();$('#res').innerHTML=`<div class="card">${av(r.s)}<b>${esc(r.s.name)}</b> <span class="muted">${r.s.id}</span>${body}</div>`;$('#sidin').focus()}}}
 r.querySelectorAll('[data-fix]').forEach(e=>e.onchange=()=>{if(!e.value)return;const[l,s]=e.dataset.fix.split('|');setAtt(D.lessons.find(x=>x.id===l),stu(s),e.value);render()});
-r.querySelectorAll('[data-send]').forEach(e=>e.onclick=()=>{const n=D.notes[e.dataset.send];n.sent=true;save();window.open('https://wa.me/'+n.to.replace(/\D/g,'')+'?text='+encodeURIComponent(n.text),'_blank','noopener');render()})}
-autoAbsent();render();
+}
+if(token&&cur){$('#root').innerHTML='<div class="login"><p class="muted">جاري التحميل...</p></div>';
+loadState().then(()=>{authed=true;autoAbsent();render()}).catch(e=>{clearSession();authMode='login';render()})}else render();
