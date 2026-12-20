@@ -1,4 +1,5 @@
 import secrets
+from pathlib import Path
 from typing import List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -8,6 +9,7 @@ from pydantic import BaseModel, Field
 import logic
 
 app = FastAPI(title="My Teacher API")
+BASE_DIR = Path(__file__).parent
 
 
 # ====================== معالجة الأخطاء ======================
@@ -84,6 +86,10 @@ class AttendanceIn(BaseModel):
     arrival_time: Optional[str] = None
 
 
+class StateIn(BaseModel):
+    data: dict
+
+
 def _slots(schedule):
     return [s.as_tuple() for s in schedule]
 
@@ -109,6 +115,18 @@ def login(body: Credentials):
 def logout(authorization: Optional[str] = Header(None)):
     if authorization and authorization.startswith("Bearer "):
         SESSIONS.pop(authorization.removeprefix("Bearer ").strip(), None)
+    return {"ok": True}
+
+
+# ====================== بيانات الواجهة ======================
+@app.get("/api/state")
+def get_state(tid: int = Depends(current_teacher_id)):
+    return logic.load_state(tid)
+
+
+@app.put("/api/state")
+def put_state(body: StateIn, tid: int = Depends(current_teacher_id)):
+    logic.store_state(tid, body.data)
     return {"ok": True}
 
 
@@ -210,18 +228,18 @@ def today(tid: int = Depends(current_teacher_id)):
 # بنقدم 3 ملفات بس بالاسم، عشان منكشفش ملفات .py أو قاعدة البيانات.
 @app.get("/")
 def index():
-    return FileResponse("index.html")
+    return FileResponse(BASE_DIR / "index.html")
 
 
 @app.get("/app.js")
 def app_js():
-    return FileResponse("app.js")
+    return FileResponse(BASE_DIR / "app.js")
 
 
 
 @app.get("/style.css")
 def style_css():
-    return FileResponse("style.css")
+    return FileResponse(BASE_DIR / "style.css")
 
 
 
@@ -229,4 +247,5 @@ def style_css():
 # run>>
 #pip install -r requirements.txt
 #uvicorn main:app --reload
+
 
