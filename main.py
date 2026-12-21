@@ -4,7 +4,7 @@ from typing import List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 import logic
 
@@ -13,19 +13,15 @@ BASE_DIR = Path(__file__).parent
 
 
 # ====================== معالجة الأخطاء ======================
-@app.exception_handler(logic.ValidationError)
-async def validation_handler(request: Request, exc: logic.ValidationError):
-    return JSONResponse(status_code=400, content={"detail": str(exc)})
+def _error(code):
+    async def handler(request: Request, exc: Exception):
+        return JSONResponse(status_code=code, content={"detail": str(exc)})
+    return handler
 
 
-@app.exception_handler(logic.NotFoundError)
-async def not_found_handler(request: Request, exc: logic.NotFoundError):
-    return JSONResponse(status_code=404, content={"detail": str(exc)})
-
-
-@app.exception_handler(logic.PermissionDenied)
-async def permission_handler(request: Request, exc: logic.PermissionDenied):
-    return JSONResponse(status_code=403, content={"detail": str(exc)})
+app.add_exception_handler(logic.ValidationError, _error(400))
+app.add_exception_handler(logic.NotFoundError, _error(404))
+app.add_exception_handler(logic.PermissionDenied, _error(403))
 
 
 # ====================== المصادقة (توكن بسيط في الذاكرة) ======================
@@ -153,75 +149,43 @@ def delete_group(group_id: int, tid: int = Depends(current_teacher_id)):
     return {"ok": True}
 
 
-@app.get("/api/groups/{group_id}/report")
-def group_report(group_id: int, warning_below: int = 60, tid: int = Depends(current_teacher_id)):
-    return logic.group_report(tid, group_id, warning_below)
-
-
 # ====================== الطلاب ======================
 @app.get("/api/students")
 def students(group_id: Optional[int] = None, tid: int = Depends(current_teacher_id)):
-    return logic.list_students(group_id)
+    return logic.list_students(tid, group_id)
 
 
 @app.post("/api/students", status_code=201)
 def create_student(body: StudentIn, tid: int = Depends(current_teacher_id)):
-    return logic.register_student(body.name, body.phone, body.group_id)
-
-
-@app.get("/api/students/{student_id}")
-def student(student_id: int, tid: int = Depends(current_teacher_id)):
-    return logic.get_student(student_id)
+    return logic.register_student(tid, body.name, body.phone, body.group_id)
 
 
 @app.put("/api/students/{student_id}")
 def edit_student(student_id: int, body: StudentIn, tid: int = Depends(current_teacher_id)):
-    return logic.edit_student(student_id, body.name, body.phone, body.group_id)
+    return logic.edit_student(tid, student_id, body.name, body.phone, body.group_id)
 
 
 @app.delete("/api/students/{student_id}")
 def delete_student(student_id: int, tid: int = Depends(current_teacher_id)):
-    logic.remove_student(student_id)
+    logic.remove_student(tid, student_id)
     return {"ok": True}
-
-
-@app.get("/api/students/{student_id}/report")
-def student_report(student_id: int, tid: int = Depends(current_teacher_id)):
-    return logic.student_report(student_id)
 
 
 # ====================== الحضور والحصص ======================
 @app.post("/api/attendance/scan")
 def scan(body: ScanIn, tid: int = Depends(current_teacher_id)):
-    return logic.scan_qr(body.student_code)
+    return logic.scan_qr(tid, body.student_code)
+
+
+@app.get("/api/lessons")
+def lessons(start: Optional[str] = None, end: Optional[str] = None, tid: int = Depends(current_teacher_id)):
+    return logic.list_lessons(tid, start, end)
 
 
 @app.put("/api/lessons/{lesson_id}/attendance")
 def set_attendance(lesson_id: int, body: AttendanceIn, tid: int = Depends(current_teacher_id)):
     logic.set_attendance(tid, lesson_id, body.student_id, body.status, body.arrival_time)
     return {"ok": True}
-
-
-@app.get("/api/lessons/{lesson_id}/sheet")
-def lesson_sheet(lesson_id: int, tid: int = Depends(current_teacher_id)):
-    return logic.lesson_sheet(tid, lesson_id)
-
-
-@app.post("/api/lessons/{lesson_id}/cancel")
-def cancel_lesson(lesson_id: int, tid: int = Depends(current_teacher_id)):
-    logic.cancel_lesson(tid, lesson_id)
-    return {"ok": True}
-
-
-# ====================== الجدول ======================
-@app.get("/api/timetable")
-def timetable(start: str, end: str, tid: int = Depends(current_teacher_id)):
-    return logic.timetable(tid, start, end)
-
-
-@app.get("/api/today")
-def today(tid: int = Depends(current_teacher_id)):
-    return logic.today_lessons(tid)
 
 
 # ====================== الواجهة ======================
@@ -236,16 +200,12 @@ def app_js():
     return FileResponse(BASE_DIR / "app.js")
 
 
-
 @app.get("/style.css")
 def style_css():
     return FileResponse(BASE_DIR / "style.css")
 
 
-
-
 # run>>
 #pip install -r requirements.txt
 #uvicorn main:app --reload
-
 
