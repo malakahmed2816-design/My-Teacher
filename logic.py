@@ -22,9 +22,9 @@ STATUSES = ("present", "late", "absent", "excused")
 
 
 # ====================== الـ Validation ======================
-def clean_name(name, field="الاسم"):
+def clean_name(name, field="الاسم", min_len=2):
     name = (name or "").strip()
-    if len(name) < 2:
+    if len(name) < min_len:
         raise ValidationError(f"{field} قصير جدًا")
     return name
 
@@ -210,7 +210,7 @@ def login(name, password):
 
 # ====================== المجموعات ======================
 def create_group(teacher_id, name, grade, slots):
-    name = clean_name(name, "اسم المجموعة")
+    name = clean_name(name, "اسم المجموعة", min_len=1)        # اسم المجموعة ممكن يبقى رقم زي «2»
     slots = clean_slots(slots)
     if not db.get("SELECT 1 FROM teachers WHERE id=?", (teacher_id,), one=True):
         raise NotFoundError("المدرس غير موجود")
@@ -225,7 +225,7 @@ def list_groups(teacher_id):
 
 def edit_group(teacher_id, group_id, name, grade, slots=None):
     _owned_group(teacher_id, group_id)
-    name = clean_name(name, "اسم المجموعة")
+    name = clean_name(name, "اسم المجموعة", min_len=1)
     if slots is not None:
         slots = clean_slots(slots)
         _check_teacher_conflict(teacher_id, slots, ignore_group_id=group_id)
