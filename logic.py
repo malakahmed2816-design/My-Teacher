@@ -138,24 +138,6 @@ class Student:
                 "phone": self.phone, "group_id": self.group_id, "created_at": self.created_at}
 
 
-class Lesson:
-    def __init__(self, id, group_id, title, date, start, end, cancelled, group_name="",
-                 students=0, attended=0):
-        self.id, self.group_id, self.title = id, group_id, title
-        self.date, self.start, self.end = date, start, end
-        self.cancelled = bool(cancelled)
-        self.group_name, self.students, self.attended = group_name, students, attended
-
-    @classmethod
-    def from_timetable_row(cls, r):       # row = نتيجة db.get_timetable
-        return cls(r[0], None, r[5], r[1], r[2], r[3], r[4], r[5], r[6], r[7])
-
-    def to_dict(self):
-        return {"id": self.id, "group_name": self.group_name, "date": self.date,
-                "start_time": self.start, "end_time": self.end, "cancelled": self.cancelled,
-                "students_count": self.students, "attended_count": self.attended}
-
-
 # ====================== دوال مساعدة داخلية ======================
 def _get_group(group_id):
     row = db.get("SELECT * FROM groups WHERE id=?", (group_id,), one=True)
@@ -176,6 +158,13 @@ def _get_student_row(student_id):
     row = db.get("SELECT * FROM students WHERE id=?", (student_id,), one=True)
     if not row:
         raise NotFoundError("الطالب غير موجود")
+    return row
+
+
+def _owned_student(teacher_id, student_id):
+    """بترجّع الطالب لو في مجموعة من مجموعات المدرس ده، وإلا PermissionDenied."""
+    row = _get_student_row(student_id)
+    _owned_group(teacher_id, row[4])
     return row
 
 
@@ -253,44 +242,41 @@ def remove_group(teacher_id, group_id):
 
 
 # ====================== الطلاب ======================
-def register_student(name, phone, group_id):
+def register_student(teacher_id, name, phone, group_id):
     name = clean_name(name)
     phone = clean_phone(phone)
-    _get_group(group_id)
+    _owned_group(teacher_id, group_id)
     code = db.add_student(name, phone, group_id)
     return Student.from_row(db.find_student_by_code(code)).to_dict()
 
 
-def get_student(student_id):
+def list_students(teacher_id, group_id=None):
+    if group_id is not None:
+        _owned_group(teacher_id, group_id)
+    return [Student.from_row(r).to_dict() for r in db.show_teacher_students(teacher_id, group_id)]
+
+
+def edit_student(teacher_id, student_id, name, phone, group_id):
+    _owned_student(teacher_id, student_id)
+    _owned_group(teacher_id, group_id)
+    db.update_student(student_id, clean_name(name), clean_phone(phone), group_id)
     return Student.from_row(_get_student_row(student_id)).to_dict()
 
 
-def list_students(group_id=None):
-    if group_id is None:
-        rows = db.show_students()
-    else:
-        _get_group(group_id)
-        rows = db.get("SELECT * FROM students WHERE group_id=?", (group_id,))
-    return [Student.from_row(r).to_dict() for r in rows]
-
-
-def edit_student(student_id, name, phone, group_id):
-    _get_student_row(student_id)
-    _get_group(group_id)
-    db.update_student(student_id, clean_name(name), clean_phone(phone), group_id)
-    return get_student(student_id)
-
-
-def remove_student(student_id):
-    _get_student_row(student_id)
+def remove_student(teacher_id, student_id):
+    _owned_student(teacher_id, student_id)
     db.delete_student(student_id)
 
 
 # ====================== الحضور ======================
-def scan_qr(student_code):
+def scan_qr(teacher_id, student_code):
     """تسجيل حضور بالـ QR. بترجّع نفس dict بتاع db.check_in."""
     if not (student_code or "").strip():
         raise ValidationError("كود الطالب فاضي")
+    st = db.find_student_by_code(student_code)
+    owner = db.get("SELECT teacher_id FROM groups WHERE id=?", (st[4],), one=True) if st else None
+    if not owner or owner[0] != teacher_id:               # طالب مدرس تاني = كأنه مش موجود
+        return {"ok": False, "msg": "لا يوجد طالب بهذا الرقم"}
     return db.check_in(student_code)
 
 
@@ -307,73 +293,24 @@ def set_attendance(teacher_id, lesson_id, student_id, status, arrival_time=None)
     db.mark_attendance(lesson_id, student_id, status, arrival_time)
 
 
-def lesson_sheet(teacher_id, lesson_id):
-    """كشف حضور حصة: كل الطلاب وحالتهم + ملخص."""
-    _owned_lesson(teacher_id, lesson_id)
-    students = [{"student_id": r[0], "student_code": r[1], "name": r[2],
-                 "status": r[3], "arrival_time": r[4]}
-                for r in db.show_lesson_attendance(lesson_id)]
-    summary = {s: sum(1 for x in students if x["status"] == s) for s in STATUSES}
-    summary["not_recorded"] = sum(1 for x in students if x["status"] is None)
-    return {"lesson_id": lesson_id, "students": students, "summary": summary}
-
-
-def cancel_lesson(teacher_id, lesson_id):
-    _owned_lesson(teacher_id, lesson_id)
-    db.run("UPDATE lessons SET cancelled=1 WHERE id=?", (lesson_id,))
-
-
-# ====================== التقارير ======================
-def student_report(student_id, grace_min=30):
-    """
-    نسبة حضور الطالب. الحصص الفايتة اللي ملهاش تسجيل بتتحسب غياب.
-    النسبة = (حاضر + متأخر) / (كل الحصص - المعذور)
-    """
-    st = _get_student_row(student_id)
-    cutoff = (datetime.now() - timedelta(minutes=grace_min)).strftime("%Y-%m-%d %H:%M")
-    rows = db.get("""SELECT COALESCE(a.status, 'absent'), COUNT(*)
-                     FROM lessons l
-                     LEFT JOIN attendance a ON a.lesson_id = l.id AND a.student_id = ?
-                     WHERE l.group_id = ? AND l.cancelled = 0
-                       AND l.lesson_date >= ?
-                       AND l.lesson_date || ' ' || l.start_time <= ?
-                     GROUP BY COALESCE(a.status, 'absent')""",
-                  (student_id, st[4], st[5], cutoff))
-    counts = {s: 0 for s in STATUSES}
-    counts.update(dict(rows))
-    total = sum(counts.values())
-    countable = total - counts["excused"]
-    rate = round((counts["present"] + counts["late"]) / countable * 100, 1) if countable else None
-    return {"student": Student.from_row(st).to_dict(), "total_lessons": total,
-            **counts, "attendance_rate": rate}
-
-
-def group_report(teacher_id, group_id, warning_below=60):
-    """تقرير المجموعة: كل طالب ونسبته، والمتعثرين (تحت warning_below)."""
-    _owned_group(teacher_id, group_id)
-    reports = [student_report(s[0]) for s in
-               db.get("SELECT id FROM students WHERE group_id=?", (group_id,))]
-    rows = [{"student_id": r["student"]["id"], "name": r["student"]["name"],
-             "attendance_rate": r["attendance_rate"], "absent": r["absent"]} for r in reports]
-    rows.sort(key=lambda r: (r["attendance_rate"] is None, r["attendance_rate"]))
-    at_risk = [r for r in rows if r["attendance_rate"] is not None and r["attendance_rate"] < warning_below]
-    rated = [r["attendance_rate"] for r in rows if r["attendance_rate"] is not None]
-    avg = round(sum(rated) / len(rated), 1) if rated else None
-    return {"group_id": group_id, "average_rate": avg, "students": rows, "at_risk": at_risk}
-
-
-# ====================== الجدول ======================
-def timetable(teacher_id, start_date, end_date):
-    start_date, end_date = clean_date(start_date), clean_date(end_date)
-    if start_date > end_date:
+# ====================== الحصص (للواجهة) ======================
+def list_lessons(teacher_id, start=None, end=None):
+    """حصص المدرس + تسجيلات الحضور بتاعتها. بتكمّل توليد الحصص الجاية وبتسجّل الغياب التلقائي."""
+    today = datetime.now().date()
+    start = clean_date(start) if start else (today - timedelta(days=365)).strftime("%Y-%m-%d")
+    end = clean_date(end) if end else (today + timedelta(days=90)).strftime("%Y-%m-%d")
+    if start > end:
         raise ValidationError("تاريخ البداية بعد تاريخ النهاية")
-    rows = db.get_timetable(teacher_id, start_date, end_date)
-    return [Lesson.from_timetable_row(r).to_dict() for r in rows]
-
-
-def today_lessons(teacher_id):
-    today = datetime.now().strftime("%Y-%m-%d")
-    return timetable(teacher_id, today, today)
+    for g in db.show_groups(teacher_id):
+        db.generate_lessons(g[0])
+    db.mark_absent(teacher_id=teacher_id)
+    lessons = [{"id": r[0], "group_id": r[1], "title": r[2], "date": r[3], "start_time": r[4],
+                "end_time": r[5], "cancelled": bool(r[6])}
+               for r in db.get_lessons_range(teacher_id, start, end)]
+    attendance = [{"lesson_id": r[0], "student_id": r[1], "student_code": r[2], "status": r[3],
+                   "arrival_time": r[4]}
+                  for r in db.get_attendance_range(teacher_id, start, end)]
+    return {"lessons": lessons, "attendance": attendance}
 
 
 # ====================== بيانات الواجهة ======================
@@ -392,4 +329,3 @@ def store_state(teacher_id, data):
     if len(text.encode("utf-8")) > MAX_STATE_BYTES:
         raise ValidationError("حجم البيانات كبير جدًا (غالبًا بسبب الصور)")
     db.save_state(teacher_id, text)
- today, today)
