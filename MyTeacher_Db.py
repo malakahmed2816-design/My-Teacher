@@ -141,19 +141,21 @@ def delete_group(id):
 def add_student(name, student_phone, group_id):
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")      # وقت انضمام الطالب للمجموعة (بتوقيت الجهاز)
     with _lock:
-        cr.execute("INSERT INTO students(name, student_phone, group_id, created_at) VALUES(?,?,?,?)",
-                   (name, student_phone, group_id, now))
-        sid = cr.lastrowid
-        code = f"MT{1000 + sid}"                     # MT1001, MT1002, ...
-        cr.execute("UPDATE students SET student_code=? WHERE id=?", (code, sid))
+        # الكود = أعلى كود موجود + 1، فمفيش تضارب مع أكواد منقولة زي MT1018
+        n = get("SELECT COALESCE(MAX(CAST(SUBSTR(student_code, 3) AS INTEGER)), 1000) + 1 FROM students", one=True)[0]
+        code = f"MT{n}"
+        cr.execute("INSERT INTO students(student_code, name, student_phone, group_id, created_at) VALUES(?,?,?,?,?)",
+                   (code, name, student_phone, group_id, now))
         conn.commit()
     return code
 
 
-def show_teacher_students(teacher_id):
-    """طلاب مجموعات المدرس ده بس."""
-    return get("SELECT s.* FROM students s JOIN groups g ON g.id = s.group_id WHERE g.teacher_id=? ORDER BY s.id",
-               (teacher_id,))
+def show_teacher_students(teacher_id, group_id=None):
+    """طلاب مجموعات المدرس ده بس (ولو group_id اتحدد: طلاب المجموعة دي بس)."""
+    sql, args = "SELECT s.* FROM students s JOIN groups g ON g.id = s.group_id WHERE g.teacher_id=?", [teacher_id]
+    if group_id is not None:
+        sql, args = sql + " AND s.group_id=?", args + [group_id]
+    return get(sql + " ORDER BY s.id", tuple(args))
 
 
 def find_student_by_code(code):
